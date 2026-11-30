@@ -11,12 +11,12 @@ from uuid import UUID
 
 import aio_pika
 from aio_pika.abc import AbstractIncomingMessage, AbstractRobustQueue, DeliveryMode
-from aio_pika.exceptions import AMQPError
+from aio_pika.exceptions import AMQPError, PublishError
 
 from pydantic import ValidationError
 
-from .model import MessageHeaders
-from .exceptions import RabbitException
+from .model import MessageHeaders, MAX_EVENT_AGE_CONTEXT_KEY, DEFAULT_MAX_EVENT_AGE_SECONDS
+from .exceptions import RabbitException, UnroutableMessageError
 from . import metrics
 
 
@@ -138,6 +138,12 @@ class RabbitProducer(_BaseRabbit):
         self._retries = retries
         self._exchange = None
         self._publish_timeout = 5
+        # A second channel for publish(require_route=True): the broker's basic.return is
+        # turned into an error only on a channel opened with on_return_raises, and that is
+        # a per-channel switch -- the main channel keeps ignoring returns, because most
+        # events legitimately have no subscriber.
+        self._routed_channel: Optional[aio_pika.RobustChannel] = None
+        self._routed_exchange = None
 
     async def connect(self) -> None:
         try:
@@ -151,7 +157,39 @@ class RabbitProducer(_BaseRabbit):
         except Exception as e:
             raise RabbitException(f"Producer init error: {e}")
 
-    async def publish(self, message: dict, routing_key: str, tracing_id: Optional[Union[str, UUID]] = None) -> None:
+    async def _get_routed_exchange(self):
+        if self._routed_exchange is None or self._routed_channel is None or self._routed_channel.is_closed:
+            conn = await self._get_connection()
+            self._routed_channel = await conn.channel(publisher_confirms=True, on_return_raises=True)
+            self._routed_exchange = await self._routed_channel.declare_exchange(
+                self._exchange_name,
+                type=aio_pika.ExchangeType.TOPIC,
+                durable=True
+            )
+        return self._routed_exchange
+
+    async def disconnect(self) -> None:
+        if self._routed_channel and not self._routed_channel.is_closed:
+            await self._routed_channel.close()
+        self._routed_channel = None
+        self._routed_exchange = None
+        await super().disconnect()
+
+    async def publish(
+            self,
+            message: dict,
+            routing_key: str,
+            tracing_id: Optional[Union[str, UUID]] = None,
+            *,
+            require_route: bool = False,
+    ) -> None:
+        """Publish ``message`` signed with the HMAC secret.
+
+        ``require_route=True`` -- the message must reach at least one queue. If no queue
+        is bound for ``routing_key``, the broker returns it and ``UnroutableMessageError``
+        is raised (not retried here: the caller decides when to try again). Without it,
+        an unroutable message is silently dropped by the broker, as before.
+        """
         routing_key = routing_key_str(routing_key)
         if not self._exchange:
             await self.connect()
@@ -186,20 +224,32 @@ class RabbitProducer(_BaseRabbit):
             body=body_bytes,
             headers=headers_model.model_dump(by_alias=True, mode="json"),
             content_type='application/json',
-            delivery_mode=DeliveryMode.PERSISTENT
+            delivery_mode=DeliveryMode.PERSISTENT,
+            # aiormq matches a basic.return to its publish by message_id; without one a
+            # returned message is only logged and the publish looks successful.
+            message_id=uuid.uuid4().hex if require_route else None,
         )
 
         start_time = time.perf_counter()
         for attempt in range(1, self._retries + 2):
             try:
+                exchange = await self._get_routed_exchange() if require_route else self._exchange
                 await asyncio.wait_for(
-                    self._exchange.publish(msg, routing_key=routing_key, timeout=self._publish_timeout),
+                    # aio-pika publishes with mandatory=True by default.
+                    exchange.publish(msg, routing_key=routing_key, timeout=self._publish_timeout),
                     timeout=self._publish_timeout + 1
                 )
                 duration = time.perf_counter() - start_time
                 metrics.messages_published_total.labels(routing_key=routing_key).inc()
                 metrics.messages_publish_duration_seconds.labels(status="SUCCESS", routing_key=routing_key).observe(duration)
                 return
+
+            except PublishError as e:
+                # Only a require_route channel raises this: the broker had no queue for the key.
+                duration = time.perf_counter() - start_time
+                metrics.messages_publish_errors_total.labels(routing_key=routing_key).inc()
+                metrics.messages_publish_duration_seconds.labels(status="ERROR", routing_key=routing_key).observe(duration)
+                raise UnroutableMessageError(f"No queue is bound for routing key '{routing_key}': {e}")
 
             except (AMQPError, asyncio.TimeoutError, ConnectionError) as e:
                 self._logger.warning(f"Publish attempt {attempt} failed: {e}")
@@ -212,7 +262,34 @@ class RabbitProducer(_BaseRabbit):
 
                 await asyncio.sleep(0.5 * attempt)
                 self._exchange = None
+                self._routed_exchange = None
                 await self.connect()
+
+    async def publish_until_routed(
+            self,
+            message: dict,
+            routing_key: str,
+            tracing_id: Optional[Union[str, UUID]] = None,
+            *,
+            initial_delay: float = 5,
+            max_delay: float = 60,
+    ) -> None:
+        """Publish with ``require_route=True`` until a queue takes the message, waiting
+        ``initial_delay`` seconds after the first failure and doubling up to ``max_delay``.
+        Retries both "no queue bound yet" and connection errors. Meant for a background task
+        (for example, registering a schedule at startup before its consumer exists); cancel
+        the task to stop."""
+        delay = initial_delay
+        while True:
+            try:
+                await self.publish(message, routing_key, tracing_id, require_route=True)
+                return
+            except RabbitException as e:
+                self._logger.warning(
+                    f"'{routing_key_str(routing_key)}' not delivered ({e}); retrying in {delay:.0f}s"
+                )
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, max_delay)
 
     async def get_health(self) -> bool:
         return (
@@ -234,15 +311,23 @@ class RabbitConsumer(_BaseRabbit):
             bindings: Dict[str, List[str]],
             prefetch_count: int = 10,
             requeue_limit: int = 3,
-            queue_type: Union[QueueType, str] = QueueType.DURABLE
+            queue_type: Union[QueueType, str] = QueueType.DURABLE,
+            max_event_age_seconds: Optional[int] = None
     ):
+        """``max_event_age_seconds`` — messages whose ``eventTimestamp`` is older than
+        this are dead-lettered instead of handled; ``None`` keeps the default of 24 hours.
+        Lower it for consumers for which a stale event is harmful (e.g. control commands),
+        raise it for consumers that must not miss anything (e.g. audit)."""
         super().__init__(connection_url, logger)
+        if max_event_age_seconds is not None and max_event_age_seconds <= 0:
+            raise ValueError("max_event_age_seconds must be positive")
         self._exchange_name = exchange_name
         self._secret = hmac_secret
         self._bindings = bindings
         self._prefetch_count = prefetch_count
         self._requeue_limit = requeue_limit
         self._queue_type = QueueType(queue_type)
+        self._max_event_age_seconds = max_event_age_seconds
         self._user_handler: Optional[Callable[[str, dict, MessageHeaders], Any]] = None
         self._consumer_tags: Dict[str, str] = {}
         self._queues: Dict[str, AbstractRobustQueue] = {}
@@ -337,16 +422,33 @@ class RabbitConsumer(_BaseRabbit):
                     await message.ack()
                     return
 
-                # 2. Schema check
+                # 2. Freshness: a stale event is dead-lettered (<exchange>_dlq via the queue's
+                # DLX), never silently dropped — it is usually the backlog of a consumer that
+                # was down. A temporary queue has no DLX, so there it is discarded.
+                max_age = self._max_event_age_seconds or DEFAULT_MAX_EVENT_AGE_SECONDS
+                age = int(time.time()) - timestamp_int
+                if age > max_age:
+                    self._logger.warning(
+                        f"DEAD-LETTERED: eventTimestamp is {age}s old (limit {max_age}s), "
+                        f"routing key '{message.routing_key}'."
+                    )
+                    metrics.messages_rejected_total.labels(queue=queue_name).inc()
+                    await message.reject(requeue=False)
+                    return
+
+                # 3. Schema check
                 try:
-                    headers_model = MessageHeaders(**message.headers)
+                    headers_model = MessageHeaders.model_validate(
+                        message.headers,
+                        context={MAX_EVENT_AGE_CONTEXT_KEY: self._max_event_age_seconds},
+                    )
                 except ValidationError as e:
                     self._logger.error(f"DROPPED: Invalid Headers Data: {e}")
                     metrics.messages_rejected_total.labels(queue=queue_name).inc()
                     await message.ack()
                     return
 
-                # 3. Parse message body
+                # 4. Parse message body
                 try:
                     body_str = message.body.decode('utf-8')
                     payload = json.loads(body_str)
@@ -356,7 +458,7 @@ class RabbitConsumer(_BaseRabbit):
                     await message.ack()
                     return
 
-                # 4. Business Logic
+                # 5. Business Logic
                 if self._user_handler:
                     await self._user_handler(message.routing_key, payload, headers_model)
 
@@ -373,10 +475,13 @@ class RabbitConsumer(_BaseRabbit):
                 # Durable queues requeue (bounded by x-delivery-limit -> DLQ).
                 # Temporary queues have no DLQ, so a requeue would loop forever —
                 # drop the message instead.
+                # basic.reject, not basic.nack: since RabbitMQ 4.3 a nack does not
+                # count towards the delivery limit, so a message that always fails
+                # would be redelivered forever instead of reaching the DLQ.
                 requeue = self._queue_type is QueueType.DURABLE
                 if requeue:
                     metrics.messages_requeued_total.labels(queue=queue_name).inc()
-                await message.nack(requeue=requeue)
+                await message.reject(requeue=requeue)
 
     async def consume(self, endpoint: Callable[[str, dict, MessageHeaders], Any]) -> None:
         self._user_handler = endpoint

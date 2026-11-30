@@ -53,6 +53,17 @@ message_router.register("event.order.create", _process_order)
 message_router.register("event.payment.receive", _process_payment)
 ```
 
+`register()` takes the payload model from the handler's annotation. Pass `model=` to
+share one handler across routing keys with different payload models:
+
+```python
+async def _store(body: BaseModel, headers: MessageHeaders):
+    pass
+
+message_router.register("event.order.create", _store, model=OrderProcessingModel)
+message_router.register("event.payment.receive", _store, model=PaymentProcessingModel)
+```
+
 ### Producer
 ```python
 import asyncio
@@ -90,6 +101,28 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
+#### Messages that must reach a queue
+By default RabbitMQ silently drops a message that no queue is bound for -- for example
+when its consumer has not started yet. Pass `require_route=True` when the message must
+not be lost that way: the broker then returns it and `UnroutableMessageError` is raised
+(it is not retried; publish again later).
+
+```python
+from irmy_messaging import UnroutableMessageError
+
+try:
+    await producer.publish(message=request, routing_key="scheduler.request", require_route=True)
+except UnroutableMessageError:
+    ...  # nobody listens yet -- try again in a while
+```
+
+`publish_until_routed()` does that retrying for you (backing off from 5 s to 60 s) and
+returns once a queue took the message; run it in a background task and cancel the task to stop:
+
+```python
+task = asyncio.create_task(producer.publish_until_routed(request, "scheduler.request"))
+```
+
 ### Consumer
 ```python
 import asyncio
@@ -116,7 +149,8 @@ async def main():
         bindings=bindings,
         exchange_name="irmy",
         prefetch_count=10,
-        requeue_limit=3
+        requeue_limit=3,
+        max_event_age_seconds=None,  # optional; None = default 24 hours
     )
 
     # Non-blocking call
@@ -182,8 +216,8 @@ The Consumer automatically performs the following checks:
 
 1. Existence: Checks for the presence of the signature header.
 2. Integrity: Validates the signature (protects against tampering with the body or the timestamp).
-3. Freshness: Checks eventTimestamp. Messages older than 5 minutes are dropped.
+3. Freshness: Checks eventTimestamp. A message older than 24 hours (or the consumer's `max_event_age_seconds`) is **dead-lettered** to `<exchange>_dlq` (rejected without requeue) and a warning is logged — usually it is the backlog of a consumer that was down, so it is kept rather than lost. On a temporary queue (no DLX) it is discarded.
 4. Schema: Validates the structure and types of all required headers.
 
  
-If any of these checks fail, the message is dropped (ACKed) immediately without being passed to the handler, and a security alert is logged.
+If any other check fails, the message is dropped (ACKed) immediately without being passed to the handler, and a security alert is logged.

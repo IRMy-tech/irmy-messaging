@@ -1,7 +1,7 @@
 import inspect
 import typing
 from logging import Logger
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 from pydantic import BaseModel
 
 from .model import MessageHeaders
@@ -14,9 +14,16 @@ class RabbitMessageRouter:
         self._routes: dict[str, tuple[type[BaseModel], Callable]] = {}
         self._logger = logger
 
-    def register(self, routing_key: str, handler: Callable) -> None:
+    def register(self, routing_key: str, handler: Callable,
+                 model: Optional[type[BaseModel]] = None) -> None:
+        """Route ``routing_key`` to ``handler``. The body is validated against
+        ``model`` when given, otherwise against the handler's single Pydantic
+        parameter annotation — pass ``model`` to share one handler across keys
+        with different payload models."""
         routing_key = routing_key_str(routing_key)
-        model_cls = self._extract_model(handler)
+        if model is not None and not (isinstance(model, type) and issubclass(model, BaseModel)):
+            raise ValueError(f"model for routing key '{routing_key}' must be a Pydantic model class")
+        model_cls = model or self._extract_model(handler)
         self._routes[routing_key] = (model_cls, handler)
         self._logger.debug("Registered handler '%s' for routing key '%s'", handler.__qualname__, routing_key)
 

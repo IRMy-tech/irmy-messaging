@@ -29,6 +29,13 @@ dependencies = [
     "prometheus-client>=0.26.0,<1",
 ]
 
+[project.urls]
+Homepage = "https://irmy.tech"
+Documentation = "https://irmy.tech/docs/"
+Source = "https://github.com/IRMy-tech/irmy-messaging"
+Issues = "https://github.com/IRMy-tech/irmy-messaging/issues"
+Changelog = "https://github.com/IRMy-tech/irmy-messaging/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
 test = [
     "pytest>=8",
